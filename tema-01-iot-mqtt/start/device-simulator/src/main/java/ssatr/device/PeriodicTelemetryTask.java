@@ -1,6 +1,8 @@
 package ssatr.device;
 
+import java.util.Locale;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * TASK PERIODIC, cu perioada T = periodMs: fiecare job citește senzorul și
@@ -31,22 +33,52 @@ public class PeriodicTelemetryTask implements Runnable {
 
     @Override
     public void run() {
-        // TODO 1: implementați bucla taskului periodic. Fiecare job:
-        //   - citiți temperatura: sensor.read()
-        //   - publicați pe Config.telemetryTopic(deviceId) mesajul "deviceId;timestamp;temperatura"
-        //     (timestamp = System.currentTimeMillis(); temperatura cu punct zecimal,
-        //      de ex. String.format(Locale.US, "%.2f", t), ca să poată fi citită
-        //      cu Double.parseDouble în business-service)
-        //   - dacă temperatura > threshold, puneți valoarea în coada alarmEvents
-        //
-        // Folosiți așteptare absolută, nu relativă: Thread.sleep(periodMs) după
-        // fiecare job duce la derivă (perioada reală devine T + C + întârzieri).
-        // Calculați eliberarea următorului job pe grilă (next = next + periodMs)
-        // și așteptați doar cât a mai rămas până la ea. Pentru grilă folosiți
-        // un timp monoton: System.nanoTime().
-        //
-        // periodMs se poate schimba în timpul rulării (comanda SET_INTERVAL),
-        // deci citiți-l la fiecare job.
+        // Grila de eliberări r_k = r_0 + k*T, pe timp monoton (nanoTime).
+        // Așteptare ABSOLUTĂ: se așteaptă până la momentul next, nu un sleep(T)
+        // după job, deci timpul de calcul și întârzierile nu se acumulează (nu apare derivă).
+        long next = System.nanoTime();
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                sleepUntil(next);
+            } catch (InterruptedException e) {
+                return;
+            }
+
+            // --- începutul jobului ---
+            long latenessUs = (System.nanoTime() - next) / 1000;   // întârzierea față de grilă
+            double t = sensor.read();
+            mqtt.publish(Config.telemetryTopic(deviceId),
+                    deviceId + ";" + System.currentTimeMillis() + ";" + String.format(Locale.US, "%.2f", t));
+            System.out.printf(Locale.US, "[periodic] T=%.2f  întârziere=%d us%n", t, latenessUs);
+
+            if (t > threshold) {
+                alarmEvents.offer(t);   // taskul periodic doar semnalează; alarma o tratează taskul sporadic
+            }
+            // --- sfârșitul jobului ---
+
+            // periodMs poate fi schimbat de SET_INTERVAL: se citește la fiecare job.
+            // Noua perioadă se aplică de la următoarea eliberare, pornind de pe grila existentă.
+            next += periodMs * 1_000_000L;
+
+            // Dacă jobul a depășit perioada (ex. publicare lentă), nu se emite o rafală
+            // de joburi de recuperare: grila se reînnoiește de la momentul curent.
+            long now = System.nanoTime();
+            if (now - next > periodMs * 1_000_000L) {
+                System.out.println("[periodic] perioadă depășită, resincronizare grilă");
+                next = now;
+            }
+        }
+    }
+
+    /** Așteaptă până la momentul absolut targetNanos (nanoTime), rezistent la treziri false. */
+    private static void sleepUntil(long targetNanos) throws InterruptedException {
+        long remaining;
+        while ((remaining = targetNanos - System.nanoTime()) > 0) {
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
+            }
+            LockSupport.parkNanos(remaining);
+        }
     }
 
     public void setPeriodMs(long periodMs) {

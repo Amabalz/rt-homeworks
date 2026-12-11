@@ -1,5 +1,6 @@
 package ssatr.device;
 
+import java.util.Locale;
 import java.util.concurrent.BlockingQueue;
 
 /**
@@ -37,14 +38,84 @@ public class AperiodicCommandTask implements Runnable {
 
     @Override
     public void run() {
-        // TODO 3: implementați taskul aperiodic:
-        //   - preluați comenzile din coadă: commands.take()
-        //   - separați numele comenzii de parametru: command.split(" ")
-        //   - executați comanda (periodic.setPeriodMs(...), sensor.reset() etc.)
-        //   - publicați confirmarea pe Config.statusTopic(deviceId)
-        //   - o comandă necunoscută sau un parametru invalid nu trebuie să
-        //     oprească taskul: publicați "ERROR <motiv>"
-        //
-        // Vezi exemplul exemple/01-taskuri/.../AperiodicTaskExample.java
+        while (!Thread.currentThread().isInterrupted()) {
+            String command;
+            try {
+                command = commands.take();   // comenzile sosesc oricând, tratate în ordinea sosirii
+            } catch (InterruptedException e) {
+                return;
+            }
+
+            long releaseNanos = System.nanoTime();
+            String result;
+            try {
+                result = execute(command.trim());
+            } catch (RuntimeException e) {
+                // orice eroare neprevăzută nu oprește taskul
+                result = "ERROR " + e.getMessage();
+            }
+
+            mqtt.publish(Config.statusTopic(deviceId), deviceId + ";" + System.currentTimeMillis() + ";" + result);
+            long responseUs = (System.nanoTime() - releaseNanos) / 1000;
+            System.out.println("[aperiodic] '" + command + "' -> " + result + " (R=" + responseUs + " us)");
+        }
+    }
+
+    /** Execută o comandă și întoarce textul confirmării ("OK ..." sau "ERROR ..."). */
+    private String execute(String command) {
+        if (command.isEmpty()) {
+            return "ERROR comandă goală";
+        }
+        String[] parts = command.split("\\s+");
+        String name = parts[0].toUpperCase();
+
+        switch (name) {
+            case "SET_INTERVAL": {
+                if (parts.length != 2) {
+                    return "ERROR SET_INTERVAL necesită un parametru: SET_INTERVAL <ms>";
+                }
+                long ms;
+                try {
+                    ms = Long.parseLong(parts[1]);
+                } catch (NumberFormatException e) {
+                    return "ERROR parametru invalid pentru SET_INTERVAL: " + parts[1];
+                }
+                if (ms <= 0) {
+                    return "ERROR intervalul trebuie să fie pozitiv: " + ms;
+                }
+                periodic.setPeriodMs(ms);
+                return "OK SET_INTERVAL " + ms;
+            }
+            case "SET_THRESHOLD": {
+                if (parts.length != 2) {
+                    return "ERROR SET_THRESHOLD necesită un parametru: SET_THRESHOLD <valoare>";
+                }
+                double value;
+                try {
+                    value = Double.parseDouble(parts[1]);
+                } catch (NumberFormatException e) {
+                    return "ERROR parametru invalid pentru SET_THRESHOLD: " + parts[1];
+                }
+                if (Double.isNaN(value) || Double.isInfinite(value)) {
+                    return "ERROR valoare invalidă: " + parts[1];
+                }
+                periodic.setThreshold(value);
+                return "OK SET_THRESHOLD " + parts[1];
+            }
+            case "RESET":
+                if (parts.length != 1) {
+                    return "ERROR RESET nu are parametri";
+                }
+                sensor.reset();
+                return "OK RESET";
+            case "STATUS":
+                if (parts.length != 1) {
+                    return "ERROR STATUS nu are parametri";
+                }
+                return "OK STATUS interval=" + periodic.getPeriodMs() + " threshold="
+                        + String.format(Locale.US, "%.2f", periodic.getThreshold());
+            default:
+                return "ERROR comandă necunoscută: " + parts[0];
+        }
     }
 }

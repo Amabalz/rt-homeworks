@@ -27,12 +27,51 @@ public class MessageProcessor implements Runnable {
 
     @Override
     public void run() {
-        // TODO 4: într-o buclă:
-        //   - preluați un mesaj: inbox.take()
-        //   - salvați mesajul în fișierul CSV: storage.append(kind, mesaj)
-        //     (CsvStorage este gata implementată)
-        //   - actualizați dashboard-ul, în funcție de kind
-        //   - alarmele și confirmările se afișează imediat în consolă
-        //   - un mesaj greșit (format invalid) nu trebuie să oprească thread-ul
+        while (!Thread.currentThread().isInterrupted()) {
+            String message;
+            try {
+                message = inbox.take();
+            } catch (InterruptedException e) {
+                return;
+            }
+
+            // un mesaj greșit nu trebuie să oprească thread-ul
+            try {
+                storage.append(kind, message);
+                process(message);
+            } catch (RuntimeException e) {
+                System.out.println("[" + kind + "] mesaj invalid ignorat: '" + message + "' (" + e + ")");
+            }
+        }
+    }
+
+    private void process(String message) {
+        String[] f = message.split(";", -1);
+        switch (kind) {
+            case "telemetry":   // deviceId;timestamp;temperatura
+                requireFields(f, 3);
+                dashboard.onTelemetry(f[0], Double.parseDouble(f[2]));
+                break;
+            case "alarm":       // deviceId;timestamp;temperatura;prag
+                requireFields(f, 4);
+                Double.parseDouble(f[2]);
+                Double.parseDouble(f[3]);
+                dashboard.onAlarm(f[0]);
+                System.out.println("!!! ALARMĂ " + f[0] + ": temperatura " + f[2] + " > prag " + f[3]);
+                break;
+            case "status":      // deviceId;timestamp;text
+                requireFields(f, 3);
+                dashboard.onStatus(f[0], f[2]);
+                System.out.println(">>> CONFIRMARE " + f[0] + ": " + f[2]);
+                break;
+            default:
+                throw new IllegalArgumentException("tip necunoscut: " + kind);
+        }
+    }
+
+    private static void requireFields(String[] fields, int expected) {
+        if (fields.length != expected) {
+            throw new IllegalArgumentException("se așteptau " + expected + " câmpuri, sunt " + fields.length);
+        }
     }
 }

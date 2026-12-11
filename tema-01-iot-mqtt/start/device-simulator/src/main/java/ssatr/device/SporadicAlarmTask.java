@@ -1,5 +1,6 @@
 package ssatr.device;
 
+import java.util.Locale;
 import java.util.concurrent.BlockingQueue;
 
 /**
@@ -19,23 +20,50 @@ public class SporadicAlarmTask implements Runnable {
     private final MqttConnection mqtt;
     private final BlockingQueue<Double> alarmEvents;
 
-    public SporadicAlarmTask(String deviceId, MqttConnection mqtt, BlockingQueue<Double> alarmEvents) {
+    private final PeriodicTelemetryTask periodic;
+
+    public SporadicAlarmTask(String deviceId, MqttConnection mqtt, BlockingQueue<Double> alarmEvents,
+                             PeriodicTelemetryTask periodic) {
         this.deviceId = deviceId;
         this.mqtt = mqtt;
         this.alarmEvents = alarmEvents;
+        this.periodic = periodic;
     }
 
     @Override
     public void run() {
-        // TODO 2: implementați taskul sporadic:
-        //   - așteptați un eveniment: alarmEvents.take()
-        //   - dacă de la ultima eliberare au trecut mai puțin de
-        //     MIN_INTERARRIVAL_MS, respingeți evenimentul (afișați un mesaj)
-        //   - altfel publicați pe Config.alarmTopic(deviceId) mesajul
-        //     "deviceId;timestamp;temperatura;prag"
-        //     (pragul curent poate fi transmis împreună cu temperatura sau
-        //      citit din PeriodicTelemetryTask; alegeți și justificați în raport)
-        //
-        // Vezi exemplul exemple/01-taskuri/.../SporadicTaskExample.java
+        // Momentul ultimei eliberări (alarme publicate), pe timp monoton; null = nicio alarmă încă
+        Long lastReleaseNanos = null;
+
+        while (!Thread.currentThread().isInterrupted()) {
+            double temperature;
+            try {
+                temperature = alarmEvents.take();   // blochează până sosește un eveniment
+            } catch (InterruptedException e) {
+                return;
+            }
+
+            long arrival = System.nanoTime();
+            if (lastReleaseNanos != null
+                    && (arrival - lastReleaseNanos) / 1_000_000L < MIN_INTERARRIVAL_MS) {
+                long sinceMs = (arrival - lastReleaseNanos) / 1_000_000L;
+                System.out.printf(Locale.US, "[sporadic] eveniment RESPINS (T=%.2f): au trecut doar %d ms < %d ms%n",
+                        temperature, sinceMs, MIN_INTERARRIVAL_MS);
+                continue;
+            }
+
+            // eliberare acceptată: jobul publică alarma
+            lastReleaseNanos = arrival;
+            // Pragul se citește din taskul periodic (valoarea curentă la publicare), nu se
+            // transmite prin coadă: coada rămâne simplă (doar temperatura), iar pragul
+            // reflectă mereu ultimul SET_THRESHOLD primit.
+            double threshold = periodic.getThreshold();
+            mqtt.publish(Config.alarmTopic(deviceId), deviceId + ";" + System.currentTimeMillis() + ";"
+                    + String.format(Locale.US, "%.2f", temperature) + ";"
+                    + String.format(Locale.US, "%.2f", threshold));
+            long responseUs = (System.nanoTime() - arrival) / 1000;
+            System.out.printf(Locale.US, "[sporadic] ALARMĂ publicată: T=%.2f > prag %.2f (R=%d us)%n",
+                    temperature, threshold, responseUs);
+        }
     }
 }
